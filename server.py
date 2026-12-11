@@ -14,10 +14,16 @@ import app as engine
 import graph_app as G
 import core, plan_rules
 from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel
 
 api = FastAPI()
+
+
+@api.get("/favicon.ico")
+def favicon():
+    """浏览器会自动请求它；没有这个路由就会在控制台留一条 404。"""
+    return Response(status_code=204)
 HTML = os.path.join(HERE, "static", "index.html")
 
 

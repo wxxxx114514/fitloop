@@ -37,7 +37,8 @@ ASK_DETAIL = "这条我拿不准，补一句份量或数量？"
 
 def node_wait(state: S):
     text = interrupt({"why": "等你说话"})
-    return {"incoming": str(text), "extra": "", "events": [], "reply": ""}
+    # answered 必须每轮重置：否则追问过一次之后，后面每一轮都不再写用户消息
+    return {"incoming": str(text), "answered": False, "events": [], "reply": ""}
 
 
 def node_parse(state: S):
@@ -158,6 +159,11 @@ def node_handle(state: S):
 
 
 def node_handoff(state: S):
+    # 医疗回复必须写进历史：否则下一轮模型只看到"膝盖疼"、看不到"请就医"，
+    # 会把后面一句也判成 special
+    st = engine.load()
+    engine.append_msg(st, "assistant", core.MEDICAL_STOP)
+    engine.save(st)
     return {"reply": core.MEDICAL_STOP}
 
 
