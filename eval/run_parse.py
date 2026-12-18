@@ -1,33 +1,16 @@
-# -*- coding: utf-8 -*-
-import sys, json, os
-# 依赖优先用 uv/pip 装好的；只有在装不上时，才回退到本地的 .pylibs 离线目录
-try:
-    import openai  # noqa: F401
-except ModuleNotFoundError:
-    _LIBS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), '.pylibs')
-    if os.path.isdir(_LIBS):
-        sys.path.insert(0, _LIBS)
-from openai import OpenAI
+"""Run the production parser against labelled cases, without opening the user's ledger."""
+import json
+import sys
+from pathlib import Path
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from app import _client
-client = _client()
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import app
+from workflow import Parsed
 
-SYS = '''你是减脂记录解析器。把用户一句话解析成若干条记录，只输出 JSON。
-kind 只能是: eat / train / weigh / special / query / end
-slot 只能是: 早 / 午 / 晚 / 加餐 / 下午 / 空字符串（没有就空字符串，不要省略）
-skipped: true 表示说过但没做（"今天没吃早饭"）
-needs_clarify: true 表示不给追加信息就算不准
+# Fixed empty context so that runs are comparable across personal installations.
+state = {"day": {"items": []}, "plan": {"kcal_range": [2070, 2270], "protein_g": 125}}
 
-硬规则:
-1. 一句话说多件事，输出多条，按时间顺序
-2. 明确"没吃/没练"也要输出，skipped=true
-3. 情绪、疲惫、想放弃、自责（"累""不想动""没忍住"）→ special，不是 query
-4. 受伤、生病、疼痛 → 只输出一条 special，绝不再补一条"未练/未吃"
-5. 纯提问（"能不能吃"）和与减脂无关的闲聊 → query，且 needs_clarify=false
-6. 只有"内容无法估量"才 needs_clarify=true（"随便吃了点""狂吃了一顿""喝了一杯"这种没份量的）
-
-输出: {"events":[{"kind":"...","slot":"...","skipped":false}],"needs_clarify":true,"why":"一句话"}'''
 
 def norm(e):
     s = e.get('slot') or ''
@@ -35,15 +18,12 @@ def norm(e):
     out = e['kind'] + ('/' + s if s else '')
     return out + '(skip)' if e.get('skipped') else out
 
-cases = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "parse_cases.json"), encoding='utf-8'))
+cases = json.loads((HERE / 'parse_cases.json').read_text(encoding='utf-8'))
 cnt_ok = clar_ok = leak = extra = 0
 rows = []
 lines = []
 for c in cases:
-    r = client.chat.completions.create(model='deepseek-chat', temperature=0, max_tokens=300,
-        messages=[{'role':'system','content':SYS},{'role':'user','content':c['text']}],
-        response_format={'type':'json_object'})
-    d = json.loads(r.choices[0].message.content)
+    d = Parsed.model_validate(app.parse(state, c["text"])).model_dump()
     got = [norm(e) for e in d.get('events', [])]
     truth = c['ev']
     kinds_ok = sorted(x.split('(')[0].split('/')[0] for x in got) == sorted(x.split('(')[0].split('/')[0] for x in truth)

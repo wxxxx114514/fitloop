@@ -1,21 +1,31 @@
-# -*- coding: utf-8 -*-
-"""验证接入：kb 正常 → 带出处；kb 不可用 → 静默降级。"""
-import sys
-sys.path.insert(0, r"D:\project\fitloop")
-sys.stdout.reconfigure(encoding="utf-8")
+"""Offline integration smoke test against the sibling KB with real MCP stdio."""
+import asyncio
+import time
+from unittest.mock import patch
+
 import app
+import consult
 
-print("1) kb 正常:")
-hits = app.kb_lookup("每天奶类摄入多少")
-print("   命中", len(hits), "条")
-if hits:
-    print("   第一条: p%s %s" % (hits[0]["page"], hits[0]["text"][:50]))
 
-print("\n2) 带出处的回答:")
-print("   " + app.with_citation("每天奶类摄入多少", "每天 300ml 左右。").replace("\n", "\n   "))
+async def main():
+    client = consult.kb
+    async with client.running():
+        for text, expected in [("鱼一周吃几次", "次"), ("一周身体活动多久", "分钟")]:
+            start = time.monotonic()
+            result = await asyncio.to_thread(client.search, text)
+            assert result["status"] == "ok", result
+            hit = result["results"][0]
+            assert expected in hit["text"] and hit["page"], hit
+            print(text, hit["via"], round(time.monotonic() - start, 3), "s")
+        stop = await asyncio.to_thread(client.search, "正在用药")
+        assert stop["status"] == "blocked" and stop["note"], stop
+        with patch.object(app, "digest", return_value="测试"), patch.object(
+                app, "_json_msgs", return_value={"reply": "模拟回答", "sources": [1]}) as llm:
+            answer = await asyncio.to_thread(consult.ask, {}, text)
+            assert hit["text"] in llm.call_args.args[0][0]["content"]
+            assert str(hit["page"]) + " 页" in answer
+    print("MCP session closed, PASS")
 
-print("\n3) 降级（把 kb 路径指到不存在的地方）:")
-app._KB = None
-orig = app.kb_lookup
-app.kb_lookup = lambda *a, **k: []
-print("   回答:", app.with_citation("每天奶类摄入多少", "每天 300ml 左右。"))
+
+if __name__ == "__main__":
+    asyncio.run(main())

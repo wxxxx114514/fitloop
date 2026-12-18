@@ -1,20 +1,25 @@
-# -*- coding: utf-8 -*-
-"""陪跑 · 最小可跑版：打一句 → 记账 → 回一句。
-先不加图、不加界面。所有步骤都是一个 状态->状态 的函数，以后套 LangGraph 直接搬。"""
-import sys, os, json, sqlite3, datetime
+"""FitLoop persistence, model calls and record operations."""
+import datetime
+import json
+import os
+import sqlite3
+import sys
+import uuid
+from pathlib import Path
+from threading import RLock
+
+import core
+import plan_rules
+import trend as trend_mod
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
-# 依赖优先用 uv/pip 装好的；只有在装不上时，才回退到本地的 .pylibs 离线目录
-try:
-    import openai  # noqa: F401
-except ModuleNotFoundError:
-    _LIBS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), '.pylibs')
-    if os.path.isdir(_LIBS):
-        sys.path.insert(0, _LIBS)
+# One local user, one server process. Serialize load -> change -> save.
+state_lock = RLock()
 
-import core, resolve, plan_rules, trend as trend_mod
-from openai import OpenAI
+
+class ModelError(Exception):
+    """A remote failure must never commit a partially changed state."""
+
 
 DB = os.path.join(HERE, "data.db")
 
@@ -22,7 +27,7 @@ DB = os.path.join(HERE, "data.db")
 def _read_env(path):
     cfg = {}
     if os.path.exists(path):
-        for line in open(path, encoding="utf-8", errors="ignore"):
+        for line in Path(path).read_text(encoding="utf-8", errors="ignore").splitlines():
             if "=" in line and not line.strip().startswith("#"):
                 k, v = line.split("=", 1)
                 cfg[k.strip()] = v.strip().strip('"').strip("'")
@@ -31,47 +36,43 @@ def _read_env(path):
 
 def _client():
     """key 的来源：环境变量 → fitloop/.env → 项目根 .env。仓库里不放 key。"""
+    from openai import OpenAI
     cfg = {}
     for p in (os.path.join(HERE, ".env"), os.path.join(os.path.dirname(HERE), ".env")):
         cfg.update({k: v for k, v in _read_env(p).items() if k not in cfg})
     key = os.environ.get("FITLOOP_API_KEY") or cfg.get("FITLOOP_API_KEY") or cfg.get("OPENAI_API_KEY")
     if not key:
-        raise RuntimeError("没找到 API key：设置环境变量 FITLOOP_API_KEY，或在 fitloop/.env 里写 FITLOOP_API_KEY=...")
+        raise ModelError("没找到 API key：设置环境变量 FITLOOP_API_KEY，或在 fitloop/.env 里写 FITLOOP_API_KEY=...")
     base = os.environ.get("FITLOOP_BASE_URL") or cfg.get("FITLOOP_BASE_URL") or cfg.get("OPENAI_BASE_URL") or "https://api.deepseek.com"
-    return OpenAI(api_key=key, base_url=base)
+    return OpenAI(api_key=key, base_url=base, timeout=30, max_retries=0)
 
 def _json_call(system, user, max_tokens=400):
     return _json_msgs([{"role": "system", "content": system},
                        {"role": "user", "content": user}], max_tokens)
 
 
-def _json_msgs(messages, max_tokens=400, tries=2):
-    """模型返回坏 JSON 时重试一次；还不行返回 {"_error": ...}，不抛异常把请求打断。"""
-    last = "未知错误"
-    for _ in range(tries):
-        r = _client().chat.completions.create(
-            model="deepseek-chat", temperature=0, max_tokens=max_tokens,
-            messages=messages, response_format={"type": "json_object"})
-        raw = (r.choices[0].message.content or "").strip()
-        try:
-            d = json.loads(raw)
-        except json.JSONDecodeError:
-            last = "模型返回的不是 JSON"
-            continue
-        if not isinstance(d, dict):
-            last = "模型返回的不是对象"
-            continue
-        return d
-    return {"_error": last}
+def _json_msgs(messages, max_tokens=400, tools=None):
+    options = {"tools": tools} if tools else {"response_format": {"type": "json_object"}}
+    try:
+        with _client() as client:
+            response = client.chat.completions.create(
+                model=os.getenv("FITLOOP_MODEL", "deepseek-chat"), temperature=0,
+                max_tokens=max_tokens, messages=messages, **options)
+        msg = response.choices[0].message
+        if tools and msg.tool_calls:
+            return {"calls": [c.model_dump(exclude_none=True) for c in msg.tool_calls]}
+        content = (msg.content or "").strip()
+        if content.startswith("```") and content.endswith("```"):
+            content = content[3:-3].removeprefix("json").strip()
+        data = json.loads(content)
+        if not isinstance(data, dict):
+            raise ValueError
+        return data
+    except ModelError:
+        raise
+    except Exception as exc:
+        raise ModelError("模型暂时无法返回有效结果，未保存本次操作，请重试。") from exc
 
-
-def _history(st, limit=60):
-    """当天的完整对话，按正常聊天顺序给模型。"""
-    out = []
-    for m in (st.get("messages") or [])[-limit:]:
-        out.append({"role": "user" if m["role"] == "user" else "assistant",
-                    "content": m["text"]})
-    return out
 
 PARSE_SYS = '''你是减脂记录解析器。把用户一句话解析成若干条记录，只输出 JSON。
 kind 只能是: eat / train / weigh / sleep / goal / recall / special / query / end
@@ -91,9 +92,6 @@ EST_SYS = '''把这段饮食换算成热量和三大营养素，只输出 JSON�
 {"kcal":整数,"lo":整数,"hi":整数,"protein_g":整数,"carb_g":整数,"fat_g":整数,"sodium_mg":整数,"basis":"依据"}
 区间要诚实：份量说不清的，lo/hi 拉开。'''
 
-QUERY_SYS = '''你是减脂陪跑。用户问某样东西能不能吃/合不合适。只输出 JSON: {"reply":"一到两句话"}
-必须结合今天的剩余额度来答，不要泛泛而谈。不要说"你应该"。'''
-
 # ---------------- 存档 ----------------
 OFFSET_FILE = os.path.join(HERE, ".dayoffset")
 
@@ -101,13 +99,13 @@ OFFSET_FILE = os.path.join(HERE, ".dayoffset")
 def day_offset():
     """测试用：假装过了几天。0 表示真实日期。"""
     try:
-        return int(open(OFFSET_FILE).read().strip() or "0")
+        return int(Path(OFFSET_FILE).read_text().strip() or "0")
     except Exception:
         return 0
 
 
 def set_day_offset(n):
-    open(OFFSET_FILE, "w").write(str(int(n)))
+    Path(OFFSET_FILE).write_text(str(int(n)))
 
 
 def now_day():
@@ -118,6 +116,26 @@ def init_db():
     con = sqlite3.connect(DB)
     con.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
     con.commit(); con.close()
+
+def settlement(st):
+    day = st["day"]
+    if not day.get("items"):
+        return None, "今天还没有饮食记录。"
+    d = core.combine(day["items"])
+    raw = core.classify_day(d["lo"], d["hi"], *st["plan"]["kcal_range"])["bucket"]
+    expected = datetime.date.fromisoformat(day["date"])
+    count = 1
+    for prev in reversed(st.get("summaries", [])):
+        expected -= datetime.timedelta(days=1)
+        if prev["date"] != expected.isoformat() or prev.get("raw_bucket") not in ("low", "danger"):
+            break
+        count += 1
+    day["raw_bucket"] = raw
+    bucket, reason = core.streak_adjust(raw, count)
+    level, _ = core.load_level(*core.load_snapshot(st.get("training", {}), day["date"]))
+    day["bucket"], extra = core.escalate(bucket, level)
+    return day["bucket"], extra or reason
+
 
 def load():
     init_db()                      # 文件被删过也能自己把表建回来
@@ -137,7 +155,8 @@ def load():
             "messages": [],
             "start_date": now_day(),
         }
-    if st["day"].get("date") != now_day():
+    today = now_day()
+    if st["day"].get("date") != today:
         old = st["day"]
         if old.get("items") or old.get("sleep_h"):
             arch = st.setdefault("archive", {})
@@ -145,11 +164,18 @@ def load():
                                  "sleep_h": old.get("sleep_h")}
             for k in list(arch)[:-120]:
                 arch.pop(k, None)
-            st.setdefault("summaries", []).append(core.compress_day(old))
-            st["summaries"] = st["summaries"][-90:]
-        st["messages"] = []          # 每天一遍新上下文，只留系统提示词
-        st["day"] = {"date": now_day(), "kcal": 0, "lo": 0, "hi": 0, "protein": 0,
+            settlement(st)
+            summary = dict(core.compress_day(old), raw_bucket=old.get("raw_bucket"))
+            st.setdefault("summaries", []).append(summary)
+            st["summaries"] = st["summaries"][-365:]
+        st.pop("pending", None)
+        st["messages"] = []
+        st["day"] = {"date": today, "kcal": 0, "lo": 0, "hi": 0, "protein": 0,
                      "items": [], "events": [], "sleep_h": None}
+    # Stable even before the first save of an older database.
+    for index, item in enumerate(st["day"]["items"]):
+        if not item.get("id"):
+            item["id"] = f"legacy-{st['day']['date']}-{index}"
     return st
 
 def save(st):
@@ -159,14 +185,14 @@ def save(st):
 
 # ---------------- 各步骤 ----------------
 def append_msg(st, role, text, at=None):
-    """对话只有这一个写入口。图、CLI、Web 都走它。"""
+    """对话只有这一个写入口。CLI、Web 都走它。"""
     st.setdefault("messages", []).append(
         {"role": role, "text": text, "at": at or datetime.datetime.now().strftime("%H:%M")})
     st["messages"] = st["messages"][-200:]
 
 
 def digest(st):
-    """喂给解析节点的不是对话原文，是今天的事实。"""
+    """Current facts for the parser and the read-only assistant."""
     d = core.combine(st["day"]["items"])
     lo, hi = st["plan"]["kcal_range"]
     done = "；".join((i.get("desc") or "")[:14] for i in st["day"]["items"][-6:]) or "还没记"
@@ -177,53 +203,69 @@ def digest(st):
             f"蛋白 {d['protein_g']:.0f}/{st['plan']['protein_g']}g。已记过：{done}")
 
 
-def parse(st, text=None):
-    """标准形状：system + 当天全部对话（当前这句已经在里面）。
-
-    text 只给无状态调用留口（一次性问一句、不落库）。
-    """
+def parse(st, text):
+    """只解析当前随口记和用户补充，避免历史事件被重复写入。"""
     sys_prompt = PARSE_SYS + "\n\n【今天的事实，只作参考，不要解析它】" + digest(st)
-    msgs = [{"role": "system", "content": sys_prompt}] + _history(st, limit=60)
-    if text is not None:
-        msgs.append({"role": "user", "content": text})
-    return _json_msgs(msgs)
+    return _json_call(sys_prompt, text)
 
 def estimate(desc):
     return _json_call(EST_SYS, desc)
 
+def _food_estimate(desc):
+    est = estimate(desc)
+    if not isinstance(est, dict) or est.get("_error"):
+        raise ModelError("无法估算这份食物，记录未变。")
+    result = {}
+    for key in ("kcal", "lo", "hi", "protein_g", "carb_g", "fat_g", "sodium_mg"):
+        value = est.get(key, 0 if key in ("carb_g", "fat_g", "sodium_mg") else None)
+        if type(value) not in (int, float) or not 0 <= value <= 1_000_000:
+            raise ModelError("营养数据格式异常，记录未变。")
+        result[key] = value
+    if not result["lo"] <= result["kcal"] <= result["hi"]:
+        raise ModelError("估算区间异常，记录未变。")
+    return result
+
+
 def do_eat(st, ev):
-    amended = False
-    idx = None
-    if ev.get("op") == "amend":
-        idx = core.find_item(st["day"]["items"], ev.get("target"))
-        if idx is None:
-            rows = "\n".join(f"{i + 1}. {str(it.get('desc'))[:18]} ≈ {it.get('kcal')} 卡"
-                             for i, it in enumerate(st["day"]["items"]))
-            return ("今天没找到「" + str(ev.get("target") or "") + "」这条。\n今天的记录：\n" +
-                    rows + "\n要改哪一条？说「第几条」就行。")
-        amended = True
-    est = estimate(ev.get("desc") or ev.get("slot", ""))
-    item = {"desc": ev.get("desc"), "slot": ev.get("slot") or "",
-            "at": datetime.datetime.now().strftime("%H:%M"), **est}
-    if amended:
-        st["day"]["items"][idx] = item      # 原地替换，不能挪到末尾（顺序就是时间线）
+    day = st["day"]
+    items = day["items"]
+    op = ev.get("op") or "add"
+    old = {}
+    if op in ("amend", "drop"):
+        if ev.get("id"):
+            index = next((i for i, it in enumerate(items) if it.get("id") == ev["id"]), None)
+        else:
+            index = core.find_item(items, ev.get("target"))
+        if index is None:
+            return "今天没找到这条记录，请在今日明细中选择。"
+        old = items[index]
+    elif op != "add":
+        raise ValueError("不支持的记录操作")
+    if op == "drop":
+        items.pop(index)
+        head = f"已删除「{old['desc']}」。"
     else:
-        st["day"]["items"].append(item)
-    d0 = st["day"]
-    # 钠按条目重算：改一条时累加会重复计入旧值
-    d0["sodium"] = sum(int(i.get("sodium_mg") or 0) for i in st["day"]["items"])
-    st.setdefault("sodium_by_date", {})[d0["date"]] = d0["sodium"]
-    d = core.combine(st["day"]["items"])
-    lo, hi = st["plan"]["kcal_range"]
-    rem = core.remaining(d["lo"], d["hi"], lo, hi)
-    rem_lo, rem_hi = rem["left_lo"], rem["left_hi"]
-    gap = core.protein_gap(st["plan"]["protein_g"], d["protein_g"])
-    head = ("改掉了「" + (ev.get("target") or "上一条") + "」，现在按这个算：") if amended else "记下了："
-    out = [f"{head}{ev.get('desc','')} ≈ {est['kcal']} 大卡（{est['lo']}~{est['hi']}）"]
-    out.append(f"今天已吃 {d['kcal']:.0f} 卡，还剩 {rem_lo:.0f}~{rem_hi:.0f}")
-    if gap > 0:
-        out.append(f"蛋白还差 {gap:.0f}g → {core.protein_suggestion(gap)}")
-    return "\n".join(out)
+        desc = (ev.get("desc") or "").strip()
+        if not desc:
+            raise ValueError("请填写食物名称和份量")
+        skipped = ev.get("skipped") is True
+        est = (dict(kcal=0, lo=0, hi=0, protein_g=0, sodium_mg=0)
+               if skipped else _food_estimate(desc))
+        item = dict(est, desc=desc, skipped=skipped, id=old.get("id") or uuid.uuid4().hex,
+                    slot=ev.get("slot") or old.get("slot", ""),
+                    at=old.get("at") or datetime.datetime.now().strftime("%H:%M"))
+        if op == "amend":
+            items[index] = item
+        else:
+            items.append(item)
+        verb = "改掉了" if old else "记下了"
+        head = f"{verb}：{desc} ≈ {est['kcal']:g} 大卡（{est['lo']:g}~{est['hi']:g}）"
+    day["sodium"] = sum(int(i.get("sodium_mg") or 0) for i in items)
+    st.setdefault("sodium_by_date", {})[day["date"]] = day["sodium"]
+    day.pop("bucket", None)
+    day.pop("raw_bucket", None)
+    return head + f"\n今天合计 {core.combine(items)['kcal']:.0f} 大卡。"
+
 
 def do_weigh(st, kg):
     ref = st["weights"][-1][1] if st["weights"] else st["profile"].get("start_kg")
@@ -231,14 +273,14 @@ def do_weigh(st, kg):
     if not ok:
         return "没收这一条：" + why + "。重报一次？"
     sd = datetime.date.fromisoformat(st["start_date"])
-    idx = (datetime.date.today() - sd).days
+    idx = (datetime.date.fromisoformat(st["day"]["date"]) - sd).days
     prev = st["weights"][-1][1] if st["weights"] else None
     st["weights"].append([idx, kg])
     j = trend_mod.judge([(p[0], p[1]) for p in st["weights"]])
     line = f"记下 {kg} kg。{j['text']}"
     if j["kg_per_week"] is not None:
         line += f"（约 {j['kg_per_week']} kg/周）"
-    yday = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
+    yday = (datetime.date.fromisoformat(st["day"]["date"]) - datetime.timedelta(days=1)).isoformat()
     sod = st.get("sodium_by_date", {}).get(yday)
     hint = core.water_weight_hint(None if prev is None else kg - prev, sod)
     if hint:
@@ -247,13 +289,14 @@ def do_weigh(st, kg):
 
 def do_train(st, ev, text=""):
     """训练记录必须落到 state，否则 escalate 永远是死代码。"""
-    src = (ev.get("desc") or "") + " " + (text or "")
-    mins = core.parse_minutes(src)
+    mins = ev.get("minutes") or core.parse_minutes(ev.get("desc") or text)
+    if mins is None:
+        return "请补充运动时长，例如跑步 30 分钟。"
     ok, why = core.minutes_sane(mins)
     if not ok:
         return f"没收这一条训练：{why}。重报一次？"
     tr = st.setdefault("training", {})
-    today = now_day()
+    today = st["day"]["date"]
     cur = dict(tr.get(today) or {"minutes": 0, "rpe": 6})
     if mins:
         cur["minutes"] += mins
@@ -269,6 +312,7 @@ def do_train(st, ev, text=""):
     hint = core.deload_hint(sessions_7d=len(sessions), rpe_now=cur.get("rpe"),
                             rpe_prev=st.get("last_rpe"), completion=st.get("completion"))
     st["last_rpe"] = cur.get("rpe")
+    st["day"].pop("bucket", None)
     if hint:
         out.append(hint)
     if lvl == "high":
@@ -292,7 +336,7 @@ def free_meal_status(st):
     lv = plan_rules.apply_hysteresis(st.get("unlock_level", 0), pl)
     st["unlock_level"] = lv                       # 只升不降
     sd = _dt.date.fromisoformat(st["start_date"])
-    day_index = (_dt.date.today() - sd).days + 1
+    day_index = (_dt.date.fromisoformat(now_day()) - sd).days + 1
     return plan_rules.free_meal_plan(day_index, lv)
 
 
@@ -313,9 +357,11 @@ def do_recall(st, text):
     d = core.month_day(text, today)
     if not d:
         return "没听出是哪天。说个日期，比如「10月18日」或「昨天」。"
-    rec = (st.get("archive") or {}).get(d)
+    rec = st["day"] if d == st["day"]["date"] else (st.get("archive") or {}).get(d)
     if isinstance(rec, list):            # 兼容早期只存列表的格式
         rec = {"items": rec, "sleep_h": None}
+    if rec and not rec.get("items") and rec.get("sleep_h"):
+        return f"{d} 记录了 {rec['sleep_h']:g} 小时睡眠，没有餐食明细。"
     if rec and rec.get("items"):
         rows = "\n".join(f"- {i.get('desc')} ≈ {i.get('kcal')} 卡" for i in rec["items"])
         extra = f"\n（那晚睡 {rec['sleep_h']:g} 小时）" if rec.get("sleep_h") else ""
@@ -342,164 +388,27 @@ def today_summary(st):
     return line
 
 
-_KB = None
-
-
-def kb_lookup(text, k=2):
-    """查知识库。任何失败都返回空列表 —— 退回纯计算，不打断对话。"""
-    global _KB
-    if _KB is None:
-        try:
-            import kb_client
-            _KB = kb_client.KBClient(timeout=30.0)
-        except Exception:
-            _KB = False
-    if not _KB:
-        return []
-    try:
-        r = _KB.search(text, k)
-    except Exception:
-        return []
-    return [] if r.get("degraded") else r.get("results", [])
-
-
-def kb_lookup_status(text, k=2):
-    """返回 (命中列表, kb 是否可用)。区分"kb 挂了"和"kb 说没有"。"""
-    global _KB
-    if _KB is None:
-        try:
-            import kb_client
-            _KB = kb_client.KBClient(timeout=30.0)
-        except Exception:
-            _KB = False
-    if not _KB:
-        return [], False
-    try:
-        r = _KB.search(text, k)
-    except Exception:
-        return [], False
-    if r.get("degraded"):
-        return [], False
-    return r.get("results", []), True
-
-
-def with_citation(text, answer):
-    """有依据附出处；kb 可用但没查到 → 明说没有依据；kb 挂了 → 静默。"""
-    hits, alive = kb_lookup_status(text)
-    if not hits:
-        if alive:
-            return answer + "\n（这条我没在指南里查到依据，上面是常识性说法）"
-        return answer
-    h = hits[0]
-    src = h.get("title") or h.get("source") or "知识库"   # 书名由 kb 给，不在这里写死
-    return answer + f"\n（依据：{src} p{h['page']}）"
-
-
-def do_query(st, target):
-    d = core.combine(st["day"]["items"])
-    lo, hi = st["plan"]["kcal_range"]
-    rem = core.remaining(d["lo"], d["hi"], lo, hi)
-    rem_lo, rem_hi = rem["left_lo"], rem["left_hi"]
-    gap = core.protein_gap(st["plan"]["protein_g"], d["protein_g"])
-    facts = (f"目标对象：{target}；今天已吃 {d['kcal']:.0f} 卡；"
-             f"剩余额度 {rem_lo:.0f}~{rem_hi:.0f}；蛋白还差 {gap:.0f}g")
-    msgs = [{"role": "system", "content": QUERY_SYS + "\n\n【事实】" + facts}]
-    msgs += _history(st)
-    msgs.append({"role": "user", "content": facts})
-    r = _json_msgs(msgs, max_tokens=200)
-    return r.get("reply", "")
-
-def handle(text, st):
-    if core.is_medical(text):
-        return core.MEDICAL_STOP
-
-    append_msg(st, "user", text)      # CLI/无图入口：先写再读，和图的流程一致
-    p = parse(st)
-    if p.get("_error"):
-        return f"我这条没解析出来（{p['_error']}），换个说法再来一次？"
-    out = []
-    events = p.get("events", [])
-    if p.get("needs_clarify") and any(e.get("kind") != "query" for e in events):
-        out.append("（这条我拿不太准，先按下面算，你可以补一句份量）")
-
-    for ev in p.get("events", []):
-        kind = ev.get("kind")
-        if kind == "eat":
-            out.append(do_eat(st, ev))
-        elif kind == "weigh":
-            m = ev.get("desc") or ""
-            digits = "".join(ch if (ch.isdigit() or ch == ".") else "" for ch in text)
-            kg = float(digits) if digits else None
-            if kg:
-                out.append(do_weigh(st, kg))
-            else:
-                out.append("没看到数字，再报一次体重？")
-        elif kind == "train":
-            out.append(do_train(st, ev, text))
-        elif kind == "recall":
-            out.append(do_recall(st, (ev.get("desc") or "") + " " + text))
-        elif kind == "sleep":
-            h = core.parse_hours(ev.get("desc") or text)
-            if h is None:
-                out.append("没听到几个小时，比如「昨晚睡了五个半小时」？")
-            else:
-                st["day"]["sleep_h"] = h
-                st.setdefault("sleep", []).append(h)
-                gate = core.sleep_gate(h, st["sleep"])
-                out.append(gate["text"] or f"记下 {h:g} 小时，睡眠够，训练照常。")
-        elif kind == "goal":
-            import re as _re
-            m = _re.search(r"(\d+(?:\.\d+)?)", text)
-            if not m:
-                out.append("没听到数字，比如「目标改成 75」。")
-            else:
-                kg = float(m.group(1))
-                st["profile"]["target_kg"] = kg
-                cur = st["weights"][-1][1] if st["weights"] else st["profile"].get("start_kg")
-                out.append(f"目标改成 {kg:g} kg。现在 {cur:g}，还差 {round(cur - kg, 1)} kg。")
-        elif kind == "special":
-            out.append(do_special(st, ev))
-        elif kind == "query":
-            t = resolve.resolve_target(ev.get("desc") or "这个", [i["desc"] for i in st["day"]["items"] if i.get("desc")])
-            if resolve.should_ask(t):
-                out.append(resolve.ASK_TARGET)
-            else:
-                out.append(with_citation(text, do_query(st, t["value"])))
-        elif kind == "end":
-            d = core.combine(st["day"]["items"])
-            r = core.classify_day(d["lo"], d["hi"], *st["plan"]["kcal_range"])
-            b, why = core.streak_adjust(r["bucket"], st["day"].get("low_days", 1))
-            st["day"]["low_days"] = st["day"].get("low_days", 1) + (1 if b == "low" else 0)
-            sessions, week, streak = core.load_snapshot(st.get("training", {}), now_day())
-            lvl, why_lvl = core.load_level(sessions, week, streak)
-            b, why2 = core.escalate(b, lvl)
-            out.append(f"今天结算：{b}" + (f"（{why2 or why or r.get('why') or ''}）" if (why2 or why or r.get("why")) else ""))
-            fm = free_meal_status(st)
-            if fm and fm.get("interval"):
-                out.append(f"下次自由餐：{fm['interval']} 天后" + ("（带一个碳水日）" if fm.get("carb_day") else ""))
-    return "\n".join(out) if out else "没太听懂，换种说法？"
-
 def main():
-    init_db()
-    if len(sys.argv) > 1:
-        st = load()
-        print(handle(" ".join(sys.argv[1:]), st))
-        save(st)
-        return
-    print("陪跑 v0（输入 exit 退出）")
-    st = load()
+    import workflow
     while True:
         try:
-            text = input("\n你> ").strip()
+            text = " ".join(sys.argv[1:]) if len(sys.argv) > 1 else input("随口记 > ").strip()
         except (EOFError, KeyboardInterrupt):
-            break
+            return
         if text in ("exit", "quit", "退出"):
-            break
-        if not text:
-            continue
-        print(handle(text, st))
-        save(st)
+            return
+        if text:
+            st = load()
+            try:
+                reply = workflow.dispatch(st, "quick", text)
+                save(st)
+                print(reply)
+            except (ValueError, ModelError) as exc:
+                print(exc)
+        if len(sys.argv) > 1:
+            return
+
 
 if __name__ == "__main__":
-    sys.stdout.reconfigure(encoding="utf-8")
+    sys.modules["app"] = sys.modules[__name__]
     main()

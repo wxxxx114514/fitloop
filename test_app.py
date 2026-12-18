@@ -1,19 +1,17 @@
 # -*- coding: utf-8 -*-
 """do_train / do_recall / 归档 的测试。用临时库，不碰 data.db。"""
-import sys, os, datetime
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-try:
-    import openai  # noqa: F401
-except ModuleNotFoundError:
-    _LIBS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), '.pylibs')
-    if os.path.isdir(_LIBS):
-        sys.path.insert(0, _LIBS)
+import datetime
+import sys
+import tempfile
+from pathlib import Path
+
 import app as engine
 import core
 
-engine.DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_test_app.db")
-if os.path.exists(engine.DB):
-    os.remove(engine.DB)
+sys.stdout.reconfigure(encoding="utf-8")
+_temp = tempfile.TemporaryDirectory()
+engine.DB = str(Path(_temp.name) / "test.db")
+engine.OFFSET_FILE = str(Path(_temp.name) / ".dayoffset")
 
 n = 0
 def eq(got, want, msg):
@@ -59,5 +57,5 @@ st2.setdefault("summaries", []).append({"date": "2026-01-01", "kcal": 1800, "ent
 far = engine.do_recall(st2, "2026-01-01")
 assert "只有合计" in far, far
 
-os.remove(engine.DB)
+_temp.cleanup()
 print(f"ALL PASS  ({n} assertions)")

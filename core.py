@@ -71,7 +71,7 @@ def remaining(day_lo, day_hi, lo=PLAN_LO, hi=PLAN_HI):
 # ============ 免责与医疗停止（字符串写死在代码里，模型无权生成） ============
 
 MEDICAL_SIGNALS = (
-    "疼", "痛", "受伤", "扭", "拉伤", "肿", "麻", "骨", "头晕", "发烧", "抻",
+    "疼", "痛", "受伤", "扭", "拉伤", "肿", "麻木", "发麻", "骨折", "骨裂", "手术", "用药", "吃药", "服药", "药物", "怀孕", "糖尿病", "高血压", "头晕", "发烧", "抻",
 )
 
 DISCLAIMER = (
@@ -388,6 +388,9 @@ def parse_minutes(text):
     """从「跑了30分钟」「练了一个半小时」「1.5小时」里抠出分钟数。"""
     import re
     t = text or ""
+    compound = re.search(r"(\d+)\s*小时\s*(\d+)\s*分", t)
+    if compound:
+        return int(compound[1]) * 60 + int(compound[2])
     if "半小时" in t:
         m = re.search(r"(\d+)\s*个半小时", t)
         if m:

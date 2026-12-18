@@ -1,16 +1,18 @@
 # -*- coding: utf-8 -*-
 """记忆的四件事：计算 / 修改 / 报警 / 隔天刷新。
 用假解析，不调模型，纯验状态流转。"""
-import sys, os, json, datetime
-sys.path.insert(0, r"D:\project\fitloop")
-sys.stdout.reconfigure(encoding="utf-8")
+import datetime
+import sys
+import tempfile
+from pathlib import Path
+
 import app as engine
 import core
 
-HERE = r"D:\project\fitloop"
-engine.DB = os.path.join(HERE, "_mem.db")
-if os.path.exists(engine.DB):
-    os.remove(engine.DB)
+sys.stdout.reconfigure(encoding="utf-8")
+_temp = tempfile.TemporaryDirectory()
+engine.DB = str(Path(_temp.name) / "test.db")
+engine.OFFSET_FILE = str(Path(_temp.name) / ".dayoffset")
 
 n = 0
 def eq(got, want, msg):
@@ -103,5 +105,5 @@ ok(len(st3["summaries"]) >= 1, "生成了摘要")
 rec = engine.do_recall(st3, "昨天")
 ok("黄焖鸡" in rec, "隔天还能查回昨天")
 
-os.remove(engine.DB)
+_temp.cleanup()
 print(f"\nALL PASS  ({n} assertions)")

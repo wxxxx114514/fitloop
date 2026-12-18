@@ -1,67 +1,97 @@
-# -*- coding: utf-8 -*-
-"""fitloop 侧的 kb 客户端：MCP over stdio，带超时与降级。
+"""MCP over stdio. Keep a single session per Web app, owned by one asyncio task."""
+import asyncio
+import json
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
 
-降级约定（和 kb 的边界一致）：
-- kb 正常     → 返回带 source/page 的片段
-- 超时/挂掉   → degraded=True，调用方退回纯计算，不解释原因
-- 检索为空    → results=[]，调用方应明确说「我这儿没有依据」
-"""
-import asyncio, os, sys, json
+KB_DIR = Path(os.getenv("FITLOOP_KB_DIR", Path(__file__).resolve().parents[1] / "fitloop-kb"))
+KB_PY = os.getenv("FITLOOP_KB_PYTHON", str(KB_DIR / ".venv" /
+                  ("Scripts/python.exe" if os.name == "nt" else "bin/python")))
 
-KB_PY = r"D:\project\fitloop-kb\.venv\Scripts\python.exe"
-KB_DIR = r"D:\project\fitloop-kb"
-DEFAULT_TIMEOUT = 3.0
+
+def unavailable():
+    return {"degraded": True, "status": "unavailable", "results": []}
 
 
 class KBClient:
-    def __init__(self, python=KB_PY, cwd=KB_DIR, timeout=DEFAULT_TIMEOUT):
+    def __init__(self, python=KB_PY, cwd=KB_DIR, timeout=6.0):
         self.python, self.cwd, self.timeout = python, cwd, timeout
+        self.loop = None
 
-    def _available(self):
-        return os.path.exists(self.python) and os.path.isdir(self.cwd)
-
-    async def _call(self, tool, args):
+    @asynccontextmanager
+    async def session(self):
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
+        params = StdioServerParameters(command=str(self.python), args=["-m", "kb.server"],
+                                       cwd=str(self.cwd), env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+        async with stdio_client(params) as (r, w), ClientSession(r, w) as session:
+            await asyncio.wait_for(session.initialize(), self.timeout)
+            yield session
 
-        params = StdioServerParameters(
-            command=self.python, args=["-m", "kb.server"], cwd=self.cwd,
-            env={**os.environ, "PYTHONIOENCODING": "utf-8"})
-        async with stdio_client(params) as (r, w):
-            async with ClientSession(r, w) as sess:
-                await sess.initialize()
-                res = await sess.call_tool(tool, args)
-                return res
+    async def _query(self, session, args):
+        res = await asyncio.wait_for(session.call_tool("search_guideline", args), self.timeout)
+        if res.is_error:
+            return unavailable()
+        data = res.structured_content or json.loads(res.content[0].text)
+        hits = data["results"]
+        if not isinstance(hits, list):
+            return unavailable()
+        return {"results": hits, "degraded": False, "note": data.get("note"),
+                "status": data.get("status") or ("ok" if hits else "empty")}
 
-    def search(self, query, k=5):
-        """同步入口：给 Agent 用。任何异常都降级，不抛。"""
-        if not self._available():
-            return {"degraded": True, "why": "kb 不可用", "results": []}
+    async def _serve(self):
+        # stdio_client / ClientSession must enter and exit in the same task.
+        request = await self.queue.get()
+        while request is not None:
+            try:
+                async with self.session() as session:
+                    while request is not None:
+                        args, future = request
+                        if not future.done():
+                            result = await self._query(session, args)
+                            if not future.done():
+                                future.set_result(result)
+                        request = await self.queue.get()
+            except Exception:
+                if request is None:
+                    return
+                if not request[1].done():
+                    request[1].set_result(unavailable())
+                request = await self.queue.get()
+
+    @asynccontextmanager
+    async def running(self):
+        self.loop = asyncio.get_running_loop()
+        self.queue = asyncio.Queue()
+        task = asyncio.create_task(self._serve())
         try:
-            res = asyncio.run(asyncio.wait_for(self._call("search_guideline", {"query": query, "k": k}),
-                                               timeout=self.timeout))
-        except asyncio.TimeoutError:
-            return {"degraded": True, "why": f"超时 {self.timeout}s", "results": []}
-        except Exception as e:
-            return {"degraded": True, "why": f"{type(e).__name__}: {str(e)[:60]}", "results": []}
+            yield
+        finally:
+            self.loop = None
+            await self.queue.put(None)
+            await task
 
-        # MCP 结果在 res.content[0].text（JSON 串）
+    async def _request(self, args):
+        if self.loop is None:
+            async with self.session() as session:
+                return await self._query(session, args)
+        future = self.loop.create_future()
+        await self.queue.put((args, future))
+        return await future
+
+    def search(self, query, k=3):
+        """Sync entry from FastAPI worker threads or the CLI."""
+        if not Path(self.python).is_file() or not Path(self.cwd).is_dir():
+            return unavailable()
+        args = {"query": query, "k": k, "lightweight": True}
         try:
-            data = json.loads(res.content[0].text)
+            if self.loop is None:
+                return asyncio.run(self._request(args))
+            pending = asyncio.run_coroutine_threadsafe(self._request(args), self.loop)
+            try:
+                return pending.result(timeout=self.timeout)
+            finally:
+                pending.cancel()
         except Exception:
-            return {"degraded": True, "why": "返回格式解析失败", "results": []}
-        return {"degraded": False, "results": data.get("results", [])}
-
-
-if __name__ == "__main__":
-    c = KBClient()
-    for q in ["每天奶类摄入多少", "维生素D补多少"]:
-        r = c.search(q)
-        print(f"\n问：{q}")
-        if r["degraded"]:
-            print("  降级:", r["why"])
-        elif not r["results"]:
-            print("  无结果（应拒答）")
-        else:
-            for x in r["results"][:2]:
-                print(f"  p{x['page']} ({x['source']}) {x['text'][:60]}")
+            return unavailable()

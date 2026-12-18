@@ -10,7 +10,7 @@
 import os, re, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PRODUCT = ['app.py', 'graph_app.py', 'server.py']
+PRODUCT = ['app.py', 'workflow.py', 'consult.py', 'server.py']
 LIB = ['core.py', 'plan_rules.py', 'trend.py', 'resolve.py']
 
 RULES = [
